@@ -23,6 +23,7 @@ static uint32_t idx = 0;          // absolute index of the next sample
 static uint32_t last_poll_ms = 0, overrun_count = 0;
 static volatile uint32_t now_t256 = 0;  // time of the latest sample plus half a sample
 static uint32_t decay_samples = 1250;
+static volatile uint32_t ep = 0;  // see epoch()
 
 // Settings
 static int32_t floor16 = (int32_t)(10.0f * COUNTS_PER_MV * SCALE);  // standstill noise: 6-7 mV pp
@@ -137,9 +138,10 @@ static void onSample(uint16_t raw, uint32_t i) {
   y_prev16 = y;
 }
 
+static uint32_t tim1ClockHz();
+
 static float tim1UpdateHz() {
-  uint32_t clk = HAL_RCC_GetPCLK2Freq();
-  if ((RCC->CFGR & RCC_CFGR_PPRE2) >= RCC_CFGR_PPRE2_2) clk *= 2;
+  const uint32_t clk = tim1ClockHz();
   const float psc = TIM1->PSC + 1.0f, rcr = TIM1->RCR + 1.0f;
   // Center-aligned: ARR ticks per half period, an update every RCR+1 half periods.
   if (TIM1->CR1 & TIM_CR1_CMS) return clk / (psc * TIM1->ARR * rcr);
@@ -159,6 +161,7 @@ void isrPoll() {
     rd = writePos();
     resetDetector();
     overrun_count++;
+    ep = ep + 1;  // idx is an estimate now: it no longer counts TIM1's updates
     last_poll_ms = ms;
     return;
   }
@@ -184,6 +187,7 @@ void begin() {
 
 void pause() {
   active = false;
+  ep = ep + 1;
   if (ADC2->CR & ADC_CR_ADSTART) {
     ADC2->CR |= ADC_CR_ADSTP;
     while (ADC2->CR & ADC_CR_ADSTP) {}
@@ -217,7 +221,43 @@ void resume() {
   last_poll_ms = millis();
   ADC2->ISR = ADC_ISR_EOC | ADC_ISR_EOS | ADC_ISR_OVR;
   ADC2->CR |= ADC_CR_ADSTART;  // armed: converts on each trigger
+  ep = ep + 1;  // samples missed while paused: idx no longer counts TIM1's updates
   active = true;
+}
+
+uint32_t epoch() { return ep; }
+
+static uint32_t tim1ClockHz() {
+  uint32_t clk = HAL_RCC_GetPCLK2Freq();
+  if ((RCC->CFGR & RCC_CFGR_PPRE2) >= RCC_CFGR_PPRE2_2) clk *= 2;
+  return clk;
+}
+
+uint32_t cyclesPerSample() {
+  const uint64_t psc = TIM1->PSC + 1ull, rcr = TIM1->RCR + 1ull;
+  const uint64_t ticks = psc * rcr * ((TIM1->CR1 & TIM_CR1_CMS) ? TIM1->ARR : TIM1->ARR + 1ull);
+  return (uint32_t)(ticks * SystemCoreClock / tim1ClockHz());
+}
+
+bool clockMark(uint32_t* t256, uint32_t* cycles, uint32_t* at_epoch) {
+  if (!active) return false;
+  const uint32_t limit = 2 * cyclesPerSample();
+  noInterrupts();
+  const uint32_t w0 = writePos(), c0 = DWT->CYCCNT;
+  uint32_t w = w0, c = c0;
+  while (w == w0 && c - c0 < limit) {
+    w = writePos();
+    c = DWT->CYCCNT;
+  }
+  // The newest sample's absolute index: processed ones (idx) plus those still waiting.
+  const uint32_t newest = idx + (w + N - rd) % N - 1;
+  const uint32_t e = ep;
+  interrupts();
+  if (w == w0) return false;
+  *t256 = newest << 8;
+  *cycles = c;
+  *at_epoch = e;
+  return true;
 }
 
 void setHystPercent(int pct) { hyst_pct = constrain(pct, 5, 45); }

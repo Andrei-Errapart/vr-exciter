@@ -21,6 +21,11 @@
 // Each pulse is checked against the expected interval to the next magnet: under half a
 // gap it is ignored as spurious, about two gaps late the labels move on by two (a pulse
 // was missed). The lock check is the backstop.
+// Index: the weak magnet (its pulse swing is about half the others'), found at the end of
+// learning as the label with the smallest swing relative to the median. It is a physical
+// position, so the OPR output (opr.h) refers to it; after a relearn it is the same magnet
+// again. Each revolution the lock check looks for the weakest swing again and counts
+// whether it is still the index.
 // Angle: label angle + speed x time since the pulse, at most 1.5 gaps ahead (so a
 // stopping rotor does not run away), plus a lead for the PWM's actuation delay.
 // Times are in 1/256 of an ADC sample (vr_adc's time base).
@@ -40,6 +45,11 @@ void setField(float theta_e, float omega_e);
 void onPulse(uint32_t t256, int32_t swing16, uint32_t now256);
 float electricalAngle(uint32_t now256);
 bool angleValid(uint32_t now256);  // a recent pulse and a speed estimate
+// For the OPR output: the last pulse's label and time (1/256 sample) and the speed
+// (mechanical rad/s). False if there is no pulse or speed yet.
+bool lastPulse(int* label, uint32_t* t256, float* omega);
+float labelAngle(int label);  // mechanical angle of a label, rad (label 0 = 0)
+float gapAngle(int label);    // from this label to the next, rad
 
 // Main-loop side.
 bool startLearning(int revolutions);  // false if already learning
@@ -47,6 +57,12 @@ void poll();                          // finishes learning, runs the lock check
 bool learning();
 bool learned();
 bool locked();                        // learned, last check at shift 0, good margin
+int indexLabel();                     // the weak magnet's label, -1 if none (not learned / not distinct)
+float indexRatio();                   // its swing / the median swing, at learning
+float indexRunnerUp();                // the next-weakest swing / median, at learning
+uint32_t indexChecks();               // revolutions checked since learning
+uint32_t indexMismatches();           // ... where another label had the weakest swing
+int lastWeakLabel();                  // the weakest label at the last check
 float speedRpm();                     // from the last quarter revolution
 uint32_t pulseCount();
 int label();

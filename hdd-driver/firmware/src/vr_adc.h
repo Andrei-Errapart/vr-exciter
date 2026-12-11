@@ -42,6 +42,16 @@ uint32_t nowT256();
 void pause();
 void resume();
 
+// For the OPR output (opr.h), which times its pulses with the CPU cycle counter (DWT).
+// The sample count matches TIM1's updates from resume() on; epoch() changes whenever
+// that stops being true (pause, resume, overrun), and then clockMark() must be called
+// again. clockMark(), from the main loop: waits (interrupts off, at most a sample period)
+// for the next sample to land in the buffer and returns its time (1/256 sample) and the
+// cycle count at that moment. False if the detector is paused or no sample came.
+uint32_t epoch();
+bool clockMark(uint32_t* t256, uint32_t* cycles, uint32_t* at_epoch);
+uint32_t cyclesPerSample();  // CPU cycles per TIM1 update (exact: the same clock)
+
 void setHystPercent(int pct);  // 5..45 % of the peak-to-peak, default 30
 // Low-pass y += (x - y) / 2^shift, shift adapted to the speed (time constant at most a
 // tenth of the pulse spacing) up to this maximum (0..5, default 3: 1/8, used at low speed).

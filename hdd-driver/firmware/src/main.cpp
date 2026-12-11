@@ -57,6 +57,14 @@
 //               between "scope begin ..." and "scope end" (see vr_scope.h). Works while
 //               running.
 //
+// OPR output (opr.h): one pulse per revolution on PB9 (WeAct P1.24), at a fixed angle past
+// the index (the weak magnet, found by CL). Only while the tracker is learned and locked.
+//   OA<deg>     angle past the index, mechanical degrees (default 0)
+//   OW<us>      pulse width, 1..1000 us (default 100)
+//   OP<1|0>     active high (default) / active low
+//   OE<1|0>     on (default) / off
+//   O           print the OPR state
+//
 // Starting always aligns the rotor first: the field is held at electrical
 // angle 0 for L ms so every start begins from a known rotor position.
 //
@@ -69,6 +77,7 @@
 #include "vr_scope.h"
 #include "vr_adc.h"
 #include "vr_track.h"
+#include "opr.h"
 #include "fast_adc.h"
 
 // Set by fw_rev.py (git describe --dirty, build time); fallbacks for other build setups.
@@ -306,6 +315,8 @@ static void printStatus() {
   Serial.print(" miss="); Serial.print(vr_track::missedPulses());
   Serial.print(" extra="); Serial.print(vr_track::extraPulses());
   Serial.print(" lag="); Serial.print(vr_track::fieldLagDeg(vr_adc::nowT256()), 1);
+  Serial.print(" opr="); Serial.print(opr::pulses());
+  Serial.print(" idx="); Serial.print(vr_track::indexLabel());
   Serial.print(" cpps="); Serial.print(vr_hz_cmp, 1);
   Serial.print(" edges="); Serial.print(vr::edgeCount());
   Serial.print(" rej="); Serial.print(vr::rejectedCount());
@@ -502,6 +513,17 @@ static void cmdClosed(char* c) {
   printClosedLoop();
 }
 
+// The OPR commands under one letter (the Commander has only 20 slots).
+static void cmdOpr(char* c) {
+  const char sub = (c && *c) ? (char)toupper(*c) : 0;
+  const char* arg = (c && *c) ? c + 1 : "";
+  if (sub == 'A') opr::setAngleDeg(atof(arg));
+  else if (sub == 'W') opr::setWidthUs(atof(arg));
+  else if (sub == 'P') opr::setActiveHigh(atoi(arg) != 0);
+  else if (sub == 'E') opr::setEnabled(atoi(arg) != 0);
+  opr::print(Serial);
+}
+
 static HardwareTimer* control_timer = nullptr;
 static void controlStep2();
 
@@ -558,6 +580,7 @@ static void controlStep2() {
     vr_track::setField(th, w * motor.pole_pairs);
   }
   vr_adc::isrPoll();  // B's new samples; pulses go to vr_track
+  opr::isrStep();     // arms the OPR pulse when its angle is near
   if (run && closed_loop) {
     rampStep();
     const float th = vr_track::electricalAngle(vr_adc::nowT256());
@@ -614,9 +637,10 @@ void setup() {
   command.add('Y', cmdVrSettings, "VR detectors: YS YP YM YA YN YQ YH YC YF YL");
   command.add('W', cmdScope, "VR scope: W<us between samples>");
   command.add('C', cmdClosed, "closed loop: CL C1 C0 CT CD CP CI");
+  command.add('O', cmdOpr, "OPR output: OA OW OP OE");
   // SimpleFOC 2.3.4's Commander has fixed arrays of 20 commands and add() does not
-  // check: a 21st overwrites memory (it broke E and R once). 17 are used; fold new
-  // ones into an existing letter, as Y and C do.
+  // check: a 21st overwrites memory (it broke E and R once). 18 are used; fold new
+  // ones into an existing letter, as Y, C and O do.
 
   // Field-angle update (alignment, ramp, open-loop move) at a fixed rate in an
   // interrupt, independent of how long the main loop takes.
@@ -633,6 +657,7 @@ void setup() {
   vr_adc::begin();  // needs TIM1 running (driver.init)
   vr_adc::pulseHz();
   vr_track::begin(motor.pole_pairs, vr_adc::sampleHz());
+  opr::begin();  // needs DWT->CYCCNT (enabled above) and vr_adc
 
   Serial.print("hdd-driver ready; driver is OFF. fw "); Serial.print(FW_REV);
   Serial.print(" built "); Serial.println(FW_BUILT);
@@ -641,6 +666,7 @@ void setup() {
 
 void loop() {
   vr_track::poll();  // finishes learning, checks the lock once per revolution
+  opr::poll();       // ties the OPR clock to the VR samples, updates its gate
 
   // VR speed, every 100 ms.
   if (millis() - last_vr_ms >= 100) {

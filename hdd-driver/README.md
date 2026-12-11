@@ -163,6 +163,7 @@ J1 12V IN ─ D1 SS54 ─┬─ +12V ── JP1.1 ┐
 | I_B | PA4, ADC2_IN17 (P2.16) | — | Phase B current (U6, RS3): same scale. On ADC2, so it can be sampled together with I_A in dual mode. |
 | I_BUS | PA3, ADC1_IN4 (P2.15) | — | VM bus current (U4 INA181A2, RS1 20 mΩ): 1 V/A, 0–3.3 A, after C1/C2 so it is averaged |
 | VR_IN | PA1, COMP1_INP / ADC12_IN2 (P2.17) | — | VR pickup coil on J3, biased to 1.65 V, 22 kΩ + BAV99 clamp, 470 pF |
+| OPR | PB9, TIM4_CH4 AF2 (P1.24) | — | One pulse per revolution, 3.3 V push-pull (5 V tolerant: open drain to 5 V would also work). **Not on the PCB yet**: wire it to the header pin. Next to P1.23 = PB8/BOOT0: don't bridge them. |
 
 - **SimpleFOC:** `BLDCDriver3PWM driver(PA8, PA9, PA10, PB12);`. The HDD
   motor has no sensors, so start with open-loop velocity control. Then:
@@ -204,9 +205,9 @@ pio run -t upload      # flash over USB DFU
 - **Console:** USB-C CDC serial, 115200. Commands are listed at the top of
   `src/main.cpp` (`E1` enable, `R<rpm>`, `V<volts>`, `A`, `F`, `I`, `J`, `P`,
   `S`, `T`, `L`, `D`, `K`, `B`, `W`, `Y` for the VR detectors, `C` for the closed
-  loop). The driver is off after reset. SimpleFOC's `Commander` holds at most 20
-  commands and does not check (a 21st broke `E` and `R` once); 17 are in use, so
-  fold new settings into an existing letter, as `Y` and `C` do.
+  loop, `O` for the OPR output). The driver is off after reset. SimpleFOC's `Commander` holds at most 20
+  commands and does not check (a 21st broke `E` and `R` once); 18 are in use, so
+  fold new settings into an existing letter, as `Y`, `C` and `O` do.
 - **Version:** `fw_rev.py` stamps the build with `git describe --dirty` and the
   build time; the boot banner and `S` (`fw=`) print it, so every bench log names
   its firmware. Bench scripts and run records: `bench/` (index `bench/runs/runs.md`).
@@ -315,6 +316,24 @@ pio run -t upload      # flash over USB DFU
   learned at 600 rpm made false lock corrections above about 1800 rpm, and from
   about 2250 rpm the voltage reached the VM/2 cap; the disc stalled near
   2420 rpm.
+
+- **OPR output (`opr.h`, untested on hardware):** one pulse per revolution on PB9
+  (P1.24) for an external device that synchronizes its sensor angles. It marks a
+  fixed mechanical angle, `OA<deg>` past the index. The index is the weak magnet,
+  which `CL` learning finds as the label with the smallest pulse swing relative to
+  the median. It is a physical position, so a relearn finds the same magnet. The
+  control interrupt predicts when the angle passes (last magnet's pulse + learned
+  angle / speed). When that is under 100 us away, it starts TIM4 in one-pulse mode
+  with the remaining delay, so the edge is not on the interrupt's 50 us grid. The CPU
+  cycle counter is tied once to the ADC sample clock (both from SYSCLK, so no drift),
+  and again after the `W` scope or an ADC overrun. No pulse unless the tracker is
+  learned and locked, at 60 rpm or more; a prediction later than 5 us is skipped,
+  not sent. `OW` sets the width (default 100 us), `OP` the polarity, `OE` on/off, `O`
+  prints the state (index label, how often another label had the weakest swing,
+  pulse / late / skipped counts, the last revolution time). After a reboot, learn
+  again with `CL` (the tracker is not stored). Set `OA` against the external device:
+  the learned index is wherever the weak magnet's pulse is detected, and the ADC
+  latency and filter delays leave a constant offset of a few us.
 
 ## Checking the fit
 
