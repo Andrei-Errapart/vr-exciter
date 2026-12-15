@@ -7,8 +7,9 @@ static constexpr float DEG = 57.29578f;
 static constexpr int QUARTER = MAGNETS / 4;  // pulses used for the speed estimate
 static constexpr float STALE_S = 0.05f;      // no pulse for this long: angle not valid
 static constexpr float MIN_MARGIN = 0.15f;   // lock check: best minus second-best correlation
-static constexpr float INDEX_MIN_GAP = 0.1f; // index: the weakest swing / median at least this
-                                             // much below the next-weakest
+static constexpr float INDEX_MIN_GAP = 0.05f; // index: the weakest swing / median at least this
+                                              // much below the next-weakest. On the bench the
+                                              // detector gave 0.58 vs 0.66 (raw signal: 0.57 vs 0.73).
 
 static int pp = 4;
 static float fs = 25000.0f;
@@ -43,6 +44,7 @@ static bool last_ok = false;
 // ---- index (the weak magnet) ----
 static volatile int index_label = -1;
 static float index_ratio = 0, index_runner = 0;
+static int index_runner_label = -1;
 static uint32_t index_checks = 0, index_mismatches = 0;
 static int last_weak = -1;
 
@@ -82,10 +84,10 @@ static bool signature(const float* iv, float* out) {
 }
 
 // The label with the smallest swing relative to the median swing (the weak magnet), its
-// ratio and the next-smallest ratio. Relative to the median, not to the neighbours: the
-// magnet with the deep trough (16 before the weak one) raises its neighbours' mean.
+// ratio, the next-smallest ratio and that one's label. Relative to the median, not to the
+// neighbours: the magnet with the deep trough (16 before the weak one) raises their mean.
 // Returns -1 if a swing is missing.
-static int weakest(const float* a, float* ratio, float* runner_up) {
+static int weakest(const float* a, float* ratio, float* runner_up, int* runner_label = nullptr) {
   float srt[MAGNETS];
   for (int i = 0; i < MAGNETS; i++) {
     if (a[i] <= 0) return -1;
@@ -98,6 +100,11 @@ static int weakest(const float* a, float* ratio, float* runner_up) {
   for (int i = 1; i < MAGNETS; i++) if (a[i] < a[w]) w = i;
   if (ratio) *ratio = srt[0] / med;
   if (runner_up) *runner_up = srt[1] / med;
+  if (runner_label) {
+    int r = w == 0 ? 1 : 0;
+    for (int i = 0; i < MAGNETS; i++) if (i != w && a[i] < a[r]) r = i;
+    *runner_label = r;
+  }
   return w;
 }
 
@@ -248,7 +255,8 @@ static void finishLearning() {
   (void)amean;
   if (!signature(iv, tm)) return;
   float ratio = 0, runner = 0;
-  int ix = weakest(a, &ratio, &runner);
+  int runner_ix = -1;
+  int ix = weakest(a, &ratio, &runner, &runner_ix);
   if (ix >= 0 && runner - ratio < INDEX_MIN_GAP) ix = -1;  // no distinct weak magnet
   // electrical offset: circular mean over labels of (field angle - pp x label angle)
   float sc = 0, ss = 0;
@@ -275,6 +283,7 @@ static void finishLearning() {
   interrupts();
   index_ratio = ratio;
   index_runner = runner;
+  index_runner_label = runner_ix;
   index_checks = index_mismatches = 0;
   last_weak = ix;
   pending_shift = last_shift = 0;
@@ -348,6 +357,7 @@ bool locked() { return is_learned && last_ok && pending_shift == 0; }
 int indexLabel() { return index_label; }
 float indexRatio() { return index_ratio; }
 float indexRunnerUp() { return index_runner; }
+int indexRunnerUpLabel() { return index_runner_label; }
 uint32_t indexChecks() { return index_checks; }
 uint32_t indexMismatches() { return index_mismatches; }
 int lastWeakLabel() { return last_weak; }

@@ -201,6 +201,7 @@ void print(Print& out) {
   out.print(" us; index label "); out.print(vr_track::indexLabel());
   out.print(" (swing "); out.print(vr_track::indexRatio(), 2);
   out.print(" of the median, next weakest "); out.print(vr_track::indexRunnerUp(), 2);
+  out.print(" at label "); out.print(vr_track::indexRunnerUpLabel());
   out.print("; checks "); out.print(vr_track::indexChecks());
   out.print(", other weakest "); out.print(vr_track::indexMismatches());
   out.print(", last "); out.print(vr_track::lastWeakLabel());

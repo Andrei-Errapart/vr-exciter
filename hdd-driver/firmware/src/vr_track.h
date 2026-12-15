@@ -60,6 +60,7 @@ bool locked();                        // learned, last check at shift 0, good ma
 int indexLabel();                     // the weak magnet's label, -1 if none (not learned / not distinct)
 float indexRatio();                   // its swing / the median swing, at learning
 float indexRunnerUp();                // the next-weakest swing / median, at learning
+int indexRunnerUpLabel();             // ... and its label
 uint32_t indexChecks();               // revolutions checked since learning
 uint32_t indexMismatches();           // ... where another label had the weakest swing
 int lastWeakLabel();                  // the weakest label at the last check
