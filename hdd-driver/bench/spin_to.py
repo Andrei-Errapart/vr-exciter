@@ -14,9 +14,11 @@ While it ramps it polls `S` once a second and stops the motor (E0) on a firmware
 nFAULT low, VM out of 9.5..16 V, or B below 80 % of the ramp for 2 s; also on Ctrl-C,
 SIGHUP or SIGTERM. Once the speed has settled it checks the OPR output (one pulse per
 revolution on PB9): it must be running, give trk_rpm / 60 pulses per second for
-OPR_WINDOW_S, skip none, and keep its index (another magnet may look weakest now and then). Then it exits and the motor keeps running,
+OPR_WINDOW_S, skip none, and keep its index. Then it exits and the motor keeps running,
 with only the firmware's own protection (overcurrent, stall guard K1). A failed OPR check
-gives exit code 1 but leaves the motor running; --no-opr skips it.
+gives exit code 1 but leaves the motor running; --no-opr skips it. It only warns when
+another magnet often shows the weakest swing: that depends on the speed, not on whether
+the pulses are right (the labels come from the interval signature and the lock check).
 
 Standard library only (termios), no pyserial. Close any terminal on the port first.
 """
@@ -43,8 +45,8 @@ SAFE_RANGE = (150, 3000)            # tested in closed loop; --force to go outsi
 VM_RANGE = (9.5, 16.0)
 OPR_WINDOW_S = 5                    # count OPR pulses over this long once the speed has settled
 OPR_MIN_RPM = 60                    # below this the firmware sends no OPR pulses (opr.cpp)
-OPR_MAX_OTHER = 0.1                 # share of lock checks where another magnet may be weakest:
-                                    # noise, about 0.1 % over 66 h at 600 rpm (2026-12-18)
+OPR_WARN_OTHER = 0.1                # warn above this share of lock checks with another magnet
+                                    # weakest: 0.1 % at 600 rpm, 49 % at 300 rpm (2026-12-18)
 
 
 class Abort(Exception):
@@ -251,7 +253,8 @@ def opr_state(b):
             continue
         o = {"why": m.group(1)}
         for key, pat in (("index", r"index label (-?\d+)"), ("ratio", r"\(swing ([\d.]+)"),
-                         ("runner", r"next weakest ([\d.]+)"), ("mismatches", r"other weakest (\d+)"), ("checks", r"checks (\d+)"),
+                         ("runner", r"next weakest ([\d.]+)"),
+                         ("mismatches", r"other weakest (\d+)"), ("checks", r"checks (\d+)"),
                          ("pulses", r" pulses (\d+)"), ("late", r" late (\d+)"),
                          ("skipped", r" skipped (\d+)")):
             f = re.search(pat, r)
@@ -299,8 +302,9 @@ def check_opr(b, w):
     if o1["skipped"] > o0["skipped"]:
         problems.append(f"{o1['skipped'] - o0['skipped']:.0f} pulses skipped (prediction too late)")
     checks, other = o1["checks"] - o0["checks"], o1["mismatches"] - o0["mismatches"]
-    if other > OPR_MAX_OTHER * max(checks, 1):
-        problems.append(f"another magnet had the weakest swing in {other:.0f} of {checks:.0f} checks")
+    if other > OPR_WARN_OTHER * max(checks, 1):
+        b.say(f"OPR warning: another magnet had the weakest swing in {other:.0f} of {checks:.0f} "
+              "lock checks (a CL at this speed may find no index)")
     if problems:
         raise OprFail("; ".join(problems))
 
