@@ -7,8 +7,9 @@ static constexpr float DEG = 57.29578f;
 static constexpr int QUARTER = MAGNETS / 4;  // pulses used for the speed estimate
 static constexpr float STALE_S = 0.05f;      // no pulse for this long: angle not valid
 static constexpr float MIN_MARGIN = 0.15f;   // lock check: best minus second-best correlation
-static constexpr float INDEX_MIN_GAP = 0.1f; // index: the weakest swing / median at least this
-                                             // much below the next-weakest
+static constexpr float INDEX_MIN_GAP = 0.05f; // index: the weakest swing / median at least this
+                                              // much below the next-weakest. On the bench the
+                                              // detector gave 0.58 vs 0.66 (raw signal: 0.57 vs 0.73).
 
 static int pp = 4;
 static float fs = 25000.0f;
@@ -43,12 +44,17 @@ static bool last_ok = false;
 // ---- index (the weak magnet) ----
 static volatile int index_label = -1;
 static float index_ratio = 0, index_runner = 0;
+static int index_runner_label = -1;
 static uint32_t index_checks = 0, index_mismatches = 0;
 static int last_weak = -1;
 
 // ---- pulse check (onPulse) ----
 static volatile uint32_t n_missed = 0, n_extra = 0;
 static uint16_t missed_by_label[MAGNETS], extra_by_label[MAGNETS];
+// Times of the last QUARTER + 1 accepted pulses, by count rather than by label: a speed
+// that does not depend on the labels (see onPulse).
+static uint32_t raw_t[QUARTER + 1];
+static uint32_t raw_n = 0;
 
 static inline float wrap2pi(float a) {
   a = fmodf(a, TWO_PI_F);
@@ -82,10 +88,10 @@ static bool signature(const float* iv, float* out) {
 }
 
 // The label with the smallest swing relative to the median swing (the weak magnet), its
-// ratio and the next-smallest ratio. Relative to the median, not to the neighbours: the
-// magnet with the deep trough (16 before the weak one) raises its neighbours' mean.
+// ratio, the next-smallest ratio and that one's label. Relative to the median, not to the
+// neighbours: the magnet with the deep trough (16 before the weak one) raises their mean.
 // Returns -1 if a swing is missing.
-static int weakest(const float* a, float* ratio, float* runner_up) {
+static int weakest(const float* a, float* ratio, float* runner_up, int* runner_label = nullptr) {
   float srt[MAGNETS];
   for (int i = 0; i < MAGNETS; i++) {
     if (a[i] <= 0) return -1;
@@ -98,6 +104,11 @@ static int weakest(const float* a, float* ratio, float* runner_up) {
   for (int i = 1; i < MAGNETS; i++) if (a[i] < a[w]) w = i;
   if (ratio) *ratio = srt[0] / med;
   if (runner_up) *runner_up = srt[1] / med;
+  if (runner_label) {
+    int r = w == 0 ? 1 : 0;
+    for (int i = 0; i < MAGNETS; i++) if (i != w && a[i] < a[r]) r = i;
+    *runner_label = r;
+  }
   return w;
 }
 
@@ -125,6 +136,7 @@ void onPulse(uint32_t t256, int32_t swing16, uint32_t now256) {
   // A pause longer than STALE_S restarts the speed history (not the labels).
   const int prev = k;
   if (prev >= 0 && (int32_t)(t256 - t[prev]) > (int32_t)(STALE_S * 4 * fs * 256)) run_cnt = 0;
+  if (run_cnt == 0) raw_n = 0;
   int kk = prev < 0 ? 0 : (prev + 1) % MAGNETS;
   const uint32_t iv256 = prev >= 0 ? t256 - t[prev] : 0;
   bool skipped = false;
@@ -133,7 +145,15 @@ void onPulse(uint32_t t256, int32_t swing16, uint32_t now256) {
   // and the lock check fixed the labels only up to two revolutions later (bench run
   // 2026-11-15_1828). Far too early: a spurious pulse, ignored. About two gaps late: one
   // was missed, so the labels move on by two at once.
-  if (prev >= 0 && run_cnt > QUARTER && omega > 0) {
+  // Only while the label speed agrees with the pulse rate: noise near standstill can push
+  // the label speed to twice the true one, and then every pulse looks two gaps late and
+  // the skips keep it there (start from standstill, 2026-12-18).
+  float omega_raw = 0;
+  if (raw_n > QUARTER) {
+    const uint32_t span = raw_t[(raw_n - 1) % (QUARTER + 1)] - raw_t[raw_n % (QUARTER + 1)];
+    if (span) omega_raw = QUARTER * (TWO_PI_F / MAGNETS) / ((float)span / 256.0f / fs);
+  }
+  if (prev >= 0 && run_cnt > QUARTER && omega > 0 && fabsf(omega - omega_raw) < 0.25f * omega_raw) {
     const float dt = (float)iv256 / 256.0f / fs;
     const int k2 = (prev + 2) % MAGNETS;
     const float e1 = gap[prev] / omega, e2 = e1 + gap[kk] / omega;
@@ -151,6 +171,8 @@ void onPulse(uint32_t t256, int32_t swing16, uint32_t now256) {
       skipped = true;
     }
   }
+  raw_t[raw_n % (QUARTER + 1)] = t256;
+  raw_n = raw_n + 1;
   t[kk] = t256;
   amp[kk] = swing16;
   ivl[kk] = (run_cnt > 0 && !skipped) ? iv256 : 0;  // no interval across a pause or a skip
@@ -248,7 +270,8 @@ static void finishLearning() {
   (void)amean;
   if (!signature(iv, tm)) return;
   float ratio = 0, runner = 0;
-  int ix = weakest(a, &ratio, &runner);
+  int runner_ix = -1;
+  int ix = weakest(a, &ratio, &runner, &runner_ix);
   if (ix >= 0 && runner - ratio < INDEX_MIN_GAP) ix = -1;  // no distinct weak magnet
   // electrical offset: circular mean over labels of (field angle - pp x label angle)
   float sc = 0, ss = 0;
@@ -275,6 +298,7 @@ static void finishLearning() {
   interrupts();
   index_ratio = ratio;
   index_runner = runner;
+  index_runner_label = runner_ix;
   index_checks = index_mismatches = 0;
   last_weak = ix;
   pending_shift = last_shift = 0;
@@ -348,6 +372,7 @@ bool locked() { return is_learned && last_ok && pending_shift == 0; }
 int indexLabel() { return index_label; }
 float indexRatio() { return index_ratio; }
 float indexRunnerUp() { return index_runner; }
+int indexRunnerUpLabel() { return index_runner_label; }
 uint32_t indexChecks() { return index_checks; }
 uint32_t indexMismatches() { return index_mismatches; }
 int lastWeakLabel() { return last_weak; }
