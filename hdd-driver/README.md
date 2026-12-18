@@ -200,6 +200,7 @@ J1 12V IN ─ D1 SS54 ─┬─ +12V ── JP1.1 ┐
 cd firmware
 pio run                # build
 pio run -t upload      # flash over USB DFU
+host_test/run.sh       # vr_track's pulse handling on the PC, synthetic pulses (g++)
 ```
 
 - **Console:** USB-C CDC serial, 115200. Commands are listed at the top of
