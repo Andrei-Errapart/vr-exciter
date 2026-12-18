@@ -29,6 +29,13 @@ second as `seq_watch.py` does. On a failed check or Ctrl-C it sends `E0`; once t
 has settled it exits and the motor keeps running, protected only by the firmware's
 trips. Targets outside 150..3000 rpm need `--force`.
 
+Before it exits it checks the OPR output (`O`, see `../README.md`) for 5 s: running,
+`trk_rpm / 60` pulses per second, none skipped, the same index, and the weak magnet the
+weakest in at least 90 % of the lock checks (single revolutions miss it, about 0.1 %). A failed OPR check gives
+exit code 1 but does not stop the motor. `OPR is not running: no distinct weak magnet`
+means the last `CL` found no index: stop (`0`) and start again to relearn. `--no-opr`
+skips the check (firmware without `O`).
+
 ## Scripts
 
 | Script | Use |

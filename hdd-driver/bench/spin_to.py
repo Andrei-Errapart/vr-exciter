@@ -12,8 +12,11 @@ down 20 to 600, 10 to 200, 5 below (closed loop cannot brake, the disc slows on 
 
 While it ramps it polls `S` once a second and stops the motor (E0) on a firmware trip,
 nFAULT low, VM out of 9.5..16 V, or B below 80 % of the ramp for 2 s; also on Ctrl-C,
-SIGHUP or SIGTERM. Once the speed has settled it exits and the motor keeps running,
-with only the firmware's own protection (overcurrent, stall guard K1).
+SIGHUP or SIGTERM. Once the speed has settled it checks the OPR output (one pulse per
+revolution on PB9): it must be running, give trk_rpm / 60 pulses per second for
+OPR_WINDOW_S, skip none, and keep its index (another magnet may look weakest now and then). Then it exits and the motor keeps running,
+with only the firmware's own protection (overcurrent, stall guard K1). A failed OPR check
+gives exit code 1 but leaves the motor running; --no-opr skips it.
 
 Standard library only (termios), no pyserial. Close any terminal on the port first.
 """
@@ -38,10 +41,18 @@ UP_RATES = [(1800, 20), (2400, 15), (float("inf"), 10)]   # rpm/s up to this spe
 DOWN_RATES = [(600, 20), (200, 10), (0, 5)]               # rpm/s while above this speed
 SAFE_RANGE = (150, 3000)            # tested in closed loop; --force to go outside
 VM_RANGE = (9.5, 16.0)
+OPR_WINDOW_S = 5                    # count OPR pulses over this long once the speed has settled
+OPR_MIN_RPM = 60                    # below this the firmware sends no OPR pulses (opr.cpp)
+OPR_MAX_OTHER = 0.1                 # share of lock checks where another magnet may be weakest:
+                                    # noise, about 0.1 % over 66 h at 600 rpm (2026-12-18)
 
 
 class Abort(Exception):
     pass
+
+
+class OprFail(Exception):
+    """The OPR check failed; unlike Abort the motor keeps running."""
 
 
 def bail(signum, frame):
@@ -62,6 +73,7 @@ class Board:
         termios.tcflush(self.fd, termios.TCIFLUSH)
         self.buf = b""
         self.status = None
+        self.status_t = None  # when the last status line came in
         self.events = []
         self.t0 = time.time()
 
@@ -80,6 +92,7 @@ class Board:
                     d = dict(re.findall(r"(\w+)=([^ ]+)", line))
                     d["state"] = line.split()[0]
                     self.status = d
+                    self.status_t = time.time()
                 elif line:
                     self.events.append(line)
 
@@ -230,12 +243,76 @@ def close_loop(b, w):
     b.cmd("C")  # the learned offset and its spread, for the record
 
 
+def opr_state(b):
+    """Send O; its fields as a dict, or None if no OPR line came back (older firmware)."""
+    for r in b.cmd("O"):
+        m = re.match(r"OPR on .*?: ([^,]+), ", r)
+        if not m:
+            continue
+        o = {"why": m.group(1)}
+        for key, pat in (("index", r"index label (-?\d+)"), ("ratio", r"\(swing ([\d.]+)"),
+                         ("runner", r"next weakest ([\d.]+)"), ("mismatches", r"other weakest (\d+)"), ("checks", r"checks (\d+)"),
+                         ("pulses", r" pulses (\d+)"), ("late", r" late (\d+)"),
+                         ("skipped", r" skipped (\d+)")):
+            f = re.search(pat, r)
+            o[key] = float(f.group(1)) if f else float("nan")
+        return o
+    return None
+
+
+def check_opr(b, w):
+    """After the speed has settled: OPR runs, one pulse per revolution, no skips, same index."""
+    end = time.time() + 5  # the gate follows the lock check, once per revolution
+    while True:
+        o0 = opr_state(b)
+        if o0 is None:
+            raise OprFail("no OPR line in the answer to O (firmware without the OPR output?)")
+        if o0["why"] == "running":
+            break
+        if time.time() > end:
+            hint = ("; stop (0) and start again to relearn" if o0["index"] < 0 else "")
+            raise OprFail(f"OPR is not running: {o0['why']}{hint}")
+        w.poll()
+    d0 = w.poll()
+    t0, rpms = b.status_t, []
+    d = d0
+    while b.status_t - t0 < OPR_WINDOW_S:
+        d = w.poll()
+        rpms.append(num(d, "trk_rpm"))
+    dt = b.status_t - t0
+    o1 = opr_state(b)
+    if o1 is None:
+        raise OprFail("no OPR line in the answer to O")
+    n = num(d, "opr") - num(d0, "opr")
+    expected = sum(rpms) / len(rpms) / 60 * dt
+    b.say(f"OPR: {n:.0f} pulses in {dt:.2f} s, expected {expected:.1f} "
+          f"(index {o1['index']:.0f}, swing {o1['ratio']:.2f}, next {o1['runner']:.2f}); "
+          f"late +{o1['late'] - o0['late']:.0f}, skipped +{o1['skipped'] - o0['skipped']:.0f}, "
+          f"other weakest +{o1['mismatches'] - o0['mismatches']:.0f}")
+    problems = []
+    if o1["why"] != "running":
+        problems.append(f"OPR stopped: {o1['why']}")
+    if o1["index"] != o0["index"]:
+        problems.append(f"the index moved from {o0['index']:.0f} to {o1['index']:.0f}")
+    if not abs(n - expected) <= max(1.5, 0.01 * expected):
+        problems.append(f"{n:.0f} pulses instead of {expected:.1f}")
+    if o1["skipped"] > o0["skipped"]:
+        problems.append(f"{o1['skipped'] - o0['skipped']:.0f} pulses skipped (prediction too late)")
+    checks, other = o1["checks"] - o0["checks"], o1["mismatches"] - o0["mismatches"]
+    if other > OPR_MAX_OTHER * max(checks, 1):
+        problems.append(f"another magnet had the weakest swing in {other:.0f} of {checks:.0f} checks")
+    if problems:
+        raise OprFail("; ".join(problems))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("rpm", type=float, help="target speed in rpm; 0 stops the motor")
     ap.add_argument("--port", help=f"serial port (default: the one matching {PORT_GLOB})")
     ap.add_argument("--force", action="store_true",
                     help=f"allow targets outside {SAFE_RANGE[0]}..{SAFE_RANGE[1]} rpm (untested)")
+    ap.add_argument("--no-opr", action="store_true",
+                    help="skip the OPR output check after the speed has settled")
     a = ap.parse_args()
 
     target = a.rpm
@@ -304,6 +381,17 @@ def main():
             ramp_to(b, w, end, rate)
         settle(b, w, target, "trk_rpm")
         b.say(f"at {target:g} rpm in closed loop; left running (stop: spin_to.py 0)")
+        if a.no_opr:
+            return 0
+        if target < OPR_MIN_RPM:
+            b.say(f"OPR not checked: no pulses below {OPR_MIN_RPM} rpm")
+            return 0
+        try:
+            check_opr(b, w)
+        except OprFail as e:
+            b.say(f"OPR CHECK FAILED: {e}; the motor keeps running")
+            return 1
+        b.say("OPR: one pulse per revolution")
         return 0
     except (Abort, KeyboardInterrupt, OSError) as e:
         b.say(f"ABORT: {e}")
